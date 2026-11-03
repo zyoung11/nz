@@ -56,11 +56,11 @@ Deploy steps:
 | `domain` | node | yes | server address, host name or IP |
 | `ip` | node | no | pinned VPN host number from 2 to 254 |
 
-The server reads `admin` as the administrator account. Machines of the admin user are approved automatically.
+The server reads `admin` as the administrator account. The admin manages every machine and every cross user relation.
 
 A node stores only `Argon2id(password, salt)` in `state.json`. Neither side keeps the password in plain text.
 
-`ip` applies at first allocation only. Reconnects always reuse the address. A pinned address owned by another machine makes approval fail with `ip ... already used by ...`. An address is bound to a machine key and cannot be taken over.
+`ip` applies at first allocation only. Reconnects always reuse the address. A pinned address owned by another machine leaves the newcomer without an address and the server log shows `ip ... already used by ...`. An address is bound to a machine key and cannot be taken over.
 
 ## Hot Reload Rules
 
@@ -78,47 +78,58 @@ On the server only `admin.password` is hot reloaded. `port`, `subnet`, `admin.na
 | `nz install --config <path>` | start the daemon and enable auto-start |
 | `nz uninstall` | stop the daemon and disable auto-start |
 | `nz reload --config <path>` | validate config and apply it |
-| `nz list [--pending]` | status line plus the user and machine tables |
-| `nz ls [--pending]` | short form of `list` |
-| `nz allow <target> [--to <machine>]` | approve or unblock or authorize |
-| `nz deny <target> [--to <machine>]` | reject or block or revoke |
+| `nz list` | status line plus the user and machine tables |
+| `nz ls` | short form of `list` |
+| `nz allow <target> [--to <target>]` | allow a machine or open a relation |
+| `nz deny <target> [--to <target>]` | deny a machine or blacklist a relation |
 | `nz version` | show version |
 
 Aliases: `version` also accepts `-v`, `-V` and `--version`. Help accepts `help`, `-h` and `--help`, and every subcommand does too.
 
-Target syntax: `friend` is a user, `friend/laptop` is a machine. `--to` picks the machine being authorized. Without `--to` the target is the machine running the command.
+Target syntax: `friend` is a user, `friend/laptop` is a machine. Without `--to` the command flips the machine permission, where a user target covers every machine of that user. With `--to` the command flips the relation between the two targets.
 
-`allow` and `deny` act on the current state of the target:
+## Permissions
 
-| Target state | `allow` | `deny` |
-| --- | --- | --- |
-| pending | approve and allocate an IP | delete the request |
-| blocked | unblock | keep blocked |
-| active | add a grant toward the target machine | block and revoke grants |
+Machines and relations are two separate layers.
+
+| Layer | Default | `allow` | `deny` |
+| --- | --- | --- | --- |
+| machine permission | allow | lifts the deny | the machine stops using the network |
+| relation | allow inside one user, deny across users | opens subject toward target | blacklists the pair in both directions |
+
+A relation is one direction: subject may actively call target. A pair with one direction forced uses relay, so the weaker side never learns addresses. An explicit deny beats an allow of the same scope, and a machine level record beats a user level record.
+
+The user state in `nz list` derives from the machine permissions: `authorized` when every machine is allowed, `partial` for a mix and `deny` when none is allowed.
+
+Who may do what:
+
+| Operation | admin | owning user | other user |
+| --- | --- | --- | --- |
+| allow or deny a machine | any machine | own machines, lifting own denies only | refused |
+| open a relation | yes | lift own blacklists only | refused |
+| blacklist a relation | yes | pairs touching the own user | refused |
+| change a relation inside one user | own user only | own user | refused |
 
 ## Join Flow
 
-A friend machine needs approval before it can join.
+A machine joins at once. There is no approval step.
 
 1. The friend writes a node `config.json` with `user` and `password`.
 2. The friend runs `sudo nz install --config config.json`.
-3. The machine generates its key and sends a request.
-4. You run `nz list --pending` to see the request.
-5. You run `nz allow friend` to approve the user.
-6. You run `nz allow friend/laptop` to approve the machine. The server pushes the approval.
+3. The machine generates its key, registers and receives its VPN address.
+4. The machine is allowed by default and starts using the network.
 
-The machine joins at once. A lost push is retried every 5 seconds.
+Cross user traffic still needs a relation. `nz allow friend --to me/laptop` opens friend toward your laptop.
 
 ## Access Control
 
 | Source | Target | Default |
 | --- | --- | --- |
-| admin machines | any machine | allowed, P2P allowed |
-| same user machines | same user machines | allowed, P2P allowed |
-| plain user machines | admin machines | denied, grants open it |
-| user A machines | user B machines | denied |
+| any machine | the server | allowed for admin machines, relations open it for others |
+| same user machines | same user machines | allowed, `deny` closes it |
+| user A machines | user B machines | denied, relations open it |
 
-A grant is a pair: who may actively call which machine. `nz allow friend` run on laptop authorizes friend to call laptop. `--to homelab` picks another machine. A user level grant covers all machines of that user, a machine level grant covers one machine.
+A relation is a pair: who may actively call which target. `nz allow friend --to me/laptop` run anywhere admin allows friend to call your laptop. A user level relation covers all machines of that user, a machine level relation covers one machine.
 
 A pair with one direction forced uses relay. The caller may start a call, the other side may only answer. A TCP SYN or an ICMP request is a call start, anything else is an answer.
 
@@ -129,7 +140,7 @@ A pair with one direction forced uses relay. The caller may start a call, the ot
 3. The routing header is signed by the machine, so the server applies policy on the header without reading the payload.
 4. The server allocates VPN addresses and binds them to machine keys.
 5. Relay packets are identified by the signed identity. The claimed source address is never trusted.
-6. Grants and blocks use keys, so renaming a machine changes nothing.
+6. Deny records and relations use keys, so renaming a machine changes nothing.
 
 ## Service Integration
 
@@ -149,7 +160,7 @@ The program directory keeps only two files.
 | log | `nz.log` | only with `--log` |
 | TUN device | kernel | created after joining |
 
-`state.json` holds the machine key pair, the cached server keys, the user table, the machine table and the grant list.
+`state.json` holds the machine key pair, the cached server keys, the user table, the machine table and the relation list.
 
 ## Mobile
 

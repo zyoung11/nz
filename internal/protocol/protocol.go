@@ -17,7 +17,6 @@ const (
 	TypeJoinChallenge  MsgType = 0x02
 	TypeJoinProof      MsgType = 0x03
 	TypeJoinReply      MsgType = 0x04
-	TypeApproveNotify  MsgType = 0x05
 	TypeKeepAlive      MsgType = 0x10
 	TypeData           MsgType = 0x11
 	TypeRelayData      MsgType = 0x12
@@ -94,13 +93,8 @@ type JoinReply struct {
 	ServerPub []byte `json:"server_pub,omitempty"`
 }
 
-type ApproveNotify struct {
-	VPNIP string `json:"vpn_ip"`
-}
-
 const (
-	ResultActive   = "active"
-	ResultPending  = "pending"
+	ResultOK       = "ok"
 	ResultRejected = "rejected"
 )
 

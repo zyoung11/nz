@@ -113,7 +113,6 @@ type PeerInfo struct {
 	VPNIP       string `json:"vpn_ip"`
 	SignPub     []byte `json:"sign_pub"`
 	ExchPub     []byte `json:"exch_pub"`
-	Trusted     bool   `json:"trusted"`
 	Status      string `json:"status"`
 	Self        bool   `json:"self"`
 	CanCall     bool   `json:"can_call"`

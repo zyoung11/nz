@@ -32,7 +32,7 @@ type statusData struct {
 	Uptime   int64  `json:"uptime_sec"`
 	Users    int    `json:"users"`
 	Machines int    `json:"machines"`
-	Pending  int    `json:"pending"`
+	Denied   int    `json:"denied"`
 }
 
 type Daemon struct {
@@ -142,7 +142,6 @@ type listData struct {
 	Status   statusData          `json:"status"`
 	Users    []state.User        `json:"users"`
 	Machines []state.MachineView `json:"machines"`
-	Grants   []state.Grant       `json:"grants"`
 }
 
 func (d *Daemon) handle(uid uint32, req ipc.Request) ipc.Response {
@@ -235,7 +234,7 @@ func (d *Daemon) startNode() {
 }
 
 func (d *Daemon) handleList() ipc.Response {
-	data := listData{Status: d.statusData(), Grants: d.st.GrantsView()}
+	data := listData{Status: d.statusData()}
 	if d.cfg.Mode == "node" {
 		reply, err := node.AdminCommand("users", "", "")
 		if err != nil {
@@ -262,12 +261,8 @@ func (d *Daemon) handleList() ipc.Response {
 }
 
 func (d *Daemon) handleAdmin(req ipc.Request) ipc.Response {
-	to := req.To
-	if to == "" && req.Command == "allow" {
-		to = d.selfName()
-	}
 	if d.cfg.Mode == "node" {
-		reply, err := node.AdminCommand(req.Command, req.Target, to)
+		reply, err := node.AdminCommand(req.Command, req.Target, req.To)
 		if err != nil {
 			return ipc.Response{OK: false, Error: err.Error()}
 		}
@@ -276,31 +271,19 @@ func (d *Daemon) handleAdmin(req ipc.Request) ipc.Response {
 		}
 		return ipc.Response{OK: true}
 	}
-	if err := d.srv.AdminCommand(req.Command, req.Target, to); err != nil {
+	if err := d.srv.AdminCommand(req.Command, req.Target, req.To, d.cfg.Admin.Name, true); err != nil {
 		return ipc.Response{OK: false, Error: err.Error()}
 	}
 	logx.Success("%s %s applied", req.Command, req.Target)
 	return ipc.Response{OK: true}
 }
 
-func (d *Daemon) selfName() string {
-	if d.cfg.Mode == "server" {
-		return "server"
-	}
-	return d.cfg.Name
-}
-
 func (d *Daemon) statusData() statusData {
 	users, machines := d.st.Snapshot()
-	pending := 0
-	for _, u := range users {
-		if u.Status == state.UserPending {
-			pending++
-		}
-	}
+	denied := 0
 	for _, m := range machines {
-		if m.Status == state.MachinePending {
-			pending++
+		if !m.Allowed() {
+			denied++
 		}
 	}
 	return statusData{
@@ -313,7 +296,7 @@ func (d *Daemon) statusData() statusData {
 		Uptime:   int64(time.Since(d.startedAt).Seconds()),
 		Users:    len(users),
 		Machines: len(machines),
-		Pending:  pending,
+		Denied:   denied,
 	}
 }
 
@@ -338,14 +321,6 @@ func loadOrCreateIdentity(st *state.State) (*identity.Identity, error) {
 		return nil, err
 	}
 	return id, nil
-}
-
-func serverIP(d *Daemon) string {
-	prefix, err := netip.ParsePrefix(d.cfg.Subnet)
-	if err != nil {
-		return ""
-	}
-	return prefix.Addr().Next().String()
 }
 
 func connStateOf(d *Daemon) string {

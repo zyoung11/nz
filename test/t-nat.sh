@@ -3,7 +3,6 @@ source "$(dirname "$0")/lib.sh"
 
 info "relay fallback when the direct path is blocked"
 
-nzs allow friend/pc >/dev/null 2>&1
 sleep 2
 
 NODE_C_IP=$(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' nz-node-c)

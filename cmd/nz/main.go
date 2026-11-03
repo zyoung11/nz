@@ -18,7 +18,7 @@ import (
 	"nz/internal/tun"
 )
 
-const version = "0.4.0"
+const version = "0.2.5"
 
 const (
 	colorMauve  = "\x1b[38;2;198;160;246m"
@@ -35,6 +35,15 @@ type command struct {
 	usage   string
 	options [][2]string
 	run     func(args []string) int
+}
+
+var commandExamples = map[string][]string{
+	"run":       {"nz run --config config.json", "nz run --config config.json --log"},
+	"install":   {"sudo nz install --config config.json"},
+	"uninstall": {"sudo nz uninstall"},
+	"reload":    {"nz reload"},
+	"allow":     {"nz allow friend/laptop", "nz allow friend --to me/laptop", "nz allow friend/pc --to me/laptop"},
+	"deny":      {"nz deny friend/laptop", "nz deny friend --to me/laptop"},
 }
 
 var commands = []command{
@@ -67,35 +76,29 @@ var commands = []command{
 	},
 	{
 		name: "list", summary: "Show status and the machine table",
-		usage: "nz list [--pending]",
-		options: [][2]string{
-			{"--pending", "show join requests only"},
-		},
-		run: listCmd,
+		usage: "nz list",
+		run:   listCmd,
 	},
 	{
 		name: "ls", summary: "Short form of list",
-		usage: "nz ls [--pending]",
-		options: [][2]string{
-			{"--pending", "show join requests only"},
-		},
-		run: listCmd,
+		usage: "nz ls",
+		run:   listCmd,
 	},
 	{
-		name: "allow", summary: "Approve or unblock or authorize",
-		usage: "nz allow <target> [--to <machine>]",
+		name: "allow", summary: "Allow a machine or open a relation",
+		usage: "nz allow <target> [--to <target>]",
 		options: [][2]string{
-			{"--to <machine>", "machine to authorize, default this machine"},
+			{"--to <target>", "relation target, empty means the machine itself"},
 		},
-		run: grantCmd("allow", "Approve or unblock or authorize"),
+		run: targetCmd("allow", "Allow a machine or open a relation"),
 	},
 	{
-		name: "deny", summary: "Reject or block or revoke",
-		usage: "nz deny <target> [--to <machine>]",
+		name: "deny", summary: "Deny a machine or blacklist a relation",
+		usage: "nz deny <target> [--to <target>]",
 		options: [][2]string{
-			{"--to <machine>", "machine to revoke, default this machine"},
+			{"--to <target>", "relation target, empty means the machine itself"},
 		},
-		run: grantCmd("deny", "Reject or block or revoke"),
+		run: targetCmd("deny", "Deny a machine or blacklist a relation"),
 	},
 	{
 		name: "version", summary: "Show version",
@@ -247,7 +250,7 @@ type statusView struct {
 	Uptime   int64  `json:"uptime_sec"`
 	Users    int    `json:"users"`
 	Machines int    `json:"machines"`
-	Pending  int    `json:"pending"`
+	Denied   int    `json:"denied"`
 }
 
 func listCmd(args []string) int {
@@ -255,13 +258,9 @@ func listCmd(args []string) int {
 	fs.Usage = func() {
 		printCommandUsage(command{
 			name: "list", summary: "Show status and the machine table",
-			usage: "nz list [--pending]",
-			options: [][2]string{
-				{"--pending", "show join requests only"},
-			},
+			usage: "nz list",
 		})
 	}
-	pending := fs.Bool("pending", false, "show join requests only")
 	fs.Parse(args)
 
 	resp, ok := send(ipc.Request{Command: "list"})
@@ -276,14 +275,13 @@ func listCmd(args []string) int {
 		Status   statusView          `json:"status"`
 		Users    []state.User        `json:"users"`
 		Machines []state.MachineView `json:"machines"`
-		Grants   []state.Grant       `json:"grants"`
 	}
 	if err := json.Unmarshal([]byte(resp.Data), &data); err != nil {
 		logx.Error("failed to decode list: %v", err)
 		return 1
 	}
 	printStatus(data.Status)
-	printUserTable(data.Users, data.Machines, data.Grants, *pending)
+	printUserTable(data.Users, data.Machines)
 	return 0
 }
 
@@ -298,8 +296,8 @@ func printStatus(st statusView) {
 		logx.Info("connection %s  vpn ip %s", st.Conn, ip)
 		logx.Info("uptime %s", formatDuration(st.Uptime))
 	} else {
-		logx.Info("uptime %s  users %d  machines %d  pending %d",
-			formatDuration(st.Uptime), st.Users, st.Machines, st.Pending)
+		logx.Info("uptime %s  users %d  machines %d  denied %d",
+			formatDuration(st.Uptime), st.Users, st.Machines, st.Denied)
 	}
 }
 
@@ -314,12 +312,12 @@ func formatDuration(sec int64) string {
 	return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
 }
 
-func grantCmd(name, summary string) func([]string) int {
+func targetCmd(name, summary string) func([]string) int {
 	return func(args []string) int {
 		subject, to, ok := parseTargetArgs(args)
 		if !ok {
 			logx.Error("nz %s needs one target", name)
-			printCommandUsage(command{name: name, summary: summary, usage: "nz " + name + " <target> [--to <machine>]"})
+			printCommandUsage(command{name: name, summary: summary, usage: "nz " + name + " <target> [--to <target>]"})
 			return 1
 		}
 		resp, ok := send(ipc.Request{Command: name, Target: subject, To: to})
@@ -384,7 +382,7 @@ func versionCmd(_ []string) int {
 
 func printCommandUsage(c command) {
 	fmt.Printf(
-		"\n%s%sn0 %s%s — %s%s\n\n"+
+		"\n%s%snz %s%s — %s%s\n\n"+
 			"%sUSAGE:%s\n"+
 			"  %s%s%s\n",
 		colorBold, colorBlue, c.name, colorReset, c.summary, colorReset,
@@ -404,8 +402,14 @@ func printCommandUsage(c command) {
 				o[0]+strings.Repeat(" ", width-len(o[0])), colorReset, o[1])
 		}
 	}
-	if strings.HasSuffix(c.usage, "<target>") {
+	if strings.Contains(c.usage, "<target>") {
 		printTargetHint()
+	}
+	if examples := commandExamples[c.name]; len(examples) > 0 {
+		fmt.Printf("\n%sEXAMPLES:%s\n", colorBold+colorMauve, colorReset)
+		for _, e := range examples {
+			fmt.Printf("  %s%s%s\n", colorBlue, e, colorReset)
+		}
 	}
 	fmt.Println()
 }
@@ -423,18 +427,17 @@ func printTargetHint() {
 
 func printUsage() {
 	fmt.Printf(
-		"\n%s%sn0%s — overlay network tool\n\n"+
+		"\n%s%snz%s — overlay network tool\n\n"+
 			"%sUSAGE:%s\n"+
-			"  %sn0%s <command> %s--config <path>%s\n\n"+
+			"  %snz%s <command>\n\n"+
 			"%sCOMMANDS:%s\n",
 		colorBold, colorBlue, colorReset,
 		colorBold+colorMauve, colorReset,
-		colorBlue, colorReset, colorYellow, colorReset,
+		colorBlue, colorReset,
 		colorBold+colorMauve, colorReset,
 	)
 	for _, c := range commands {
 		fmt.Printf("  %s%-10s%s %s\n", colorGreen, c.name, colorReset, c.summary)
 	}
-	printTargetHint()
 	fmt.Println()
 }

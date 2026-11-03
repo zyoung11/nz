@@ -3,8 +3,6 @@ source "$(dirname "$0")/lib.sh"
 
 info "cli display semantics"
 
-nzs allow friend >/dev/null 2>&1
-nzs allow friend/pc >/dev/null 2>&1
 sleep 2
 
 info "local row follows the querying machine"
@@ -13,10 +11,14 @@ echo "$out" | grep -q "server" && expect_contains "server view marks server loca
 out=$(podman exec nz-node-a nz list 2>&1)
 expect_contains "node view marks itself local" "$out" "local"
 expect_contains "node view shows its own user group" "$out" "me"
+server_row=$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep "server")
+expect_contains "node view shows the server online" "$server_row" "online"
 
 info "status words are consistent"
-out=$(podman exec nz-server nz list --pending 2>&1)
-expect_contains "pending view lists pending" "$out" "pending"
+out=$(podman exec nz-server nz list 2>&1)
+expect_contains "user state shows authorized" "$out" "authorized"
+expect_contains "machine permission shows allow" "$out" "allow"
+expect_contains "device status shows online" "$out" "online"
 
 info "aliases match the real command"
 out1=$(podman exec nz-server nz version 2>&1)

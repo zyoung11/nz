@@ -3,8 +3,7 @@ source "$(dirname "$0")/lib.sh"
 
 info "machine lifecycle"
 
-nzs allow friend >/dev/null 2>&1
-nzs allow friend/pc >/dev/null 2>&1
+nzs allow friend --to me/server >/dev/null 2>&1
 sleep 2
 
 info "block a machine"
@@ -12,7 +11,7 @@ out=$(nzs deny friend/pc 2>&1)
 expect_contains "machine block done" "$out" "done"
 sleep 2
 out=$(nzs list 2>&1)
-expect_contains "machine shows blocked" "$out" "blocked"
+expect_contains "machine shows deny" "$out" "deny"
 if ping_vpn node-c 192.168.100.1; then
 	err "blocked machine still sends traffic"
 	FAILS=$((FAILS + 1))
@@ -36,7 +35,7 @@ out=$(nzs deny friend 2>&1)
 expect_contains "user block done" "$out" "done"
 sleep 2
 out=$(nzs list 2>&1)
-expect_contains "user block shows blocked" "$out" "blocked"
+expect_contains "user block shows deny" "$out" "deny"
 ip_pc=$(machine_ip_by_name pc)
 if ping_vpn node-b "$ip_pc"; then
 	err "machine of blocked user still sends traffic"
@@ -57,17 +56,17 @@ else
 	FAILS=$((FAILS + 1))
 fi
 
-info "reject a pending request"
+info "deny a fresh machine"
 podman exec nz-node-c sh -c 'cp /cfg/state.json /cfg/state.bak'
 podman exec nz-node-c rm -f /cfg/state.json
 podman exec nz-node-c sh -c 'echo "{\"mode\":\"node\",\"user\":\"friend\",\"password\":\"friendpw\",\"name\":\"tempmachine\",\"domain\":\"nz-server\",\"port\":4399}" > /cfg/config.json'
 start_node_daemon node-c
-wait_pending tempmachine
+wait_registered tempmachine
 out=$(nzs deny friend/tempmachine 2>&1)
-expect_contains "pending request rejected" "$out" "done"
+expect_contains "fresh machine denied" "$out" "done"
 sleep 1
-out=$(nzs list --pending 2>&1)
-expect_not_contains "rejected request gone from pending" "$out" "tempmachine"
+out=$(nzs list 2>&1)
+expect_contains "denied machine shows deny" "$out" "deny"
 
 info "restoring pc for later suites"
 podman exec nz-node-c sh -c 'mv /cfg/state.bak /cfg/state.json'

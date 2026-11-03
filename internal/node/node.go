@@ -48,12 +48,7 @@ func setConnState(state, ip string) {
 	connVPNIP.Store(ip)
 }
 
-var selfBlocked atomic.Bool
-
-// SelfBlocked reports whether the server marked this machine blocked.
-func SelfBlocked() bool {
-	return selfBlocked.Load()
-}
+var selfDenied atomic.Bool
 
 type peer struct {
 	signPub     []byte
@@ -82,7 +77,6 @@ type Node struct {
 	pending        map[netip.Addr][]pendingPkt
 	queryReplyCh   chan protocol.Envelope
 	joinReplyCh    chan protocol.Envelope
-	approveCh      chan protocol.Envelope
 	listReplyCh    chan protocol.Envelope
 	adminReplyCh   chan protocol.Envelope
 	lastServerSeen time.Time
@@ -102,7 +96,6 @@ func Run(ctx context.Context, cfg *config.Config, st *state.State, id *identity.
 		pending:      make(map[netip.Addr][]pendingPkt),
 		queryReplyCh: make(chan protocol.Envelope, 1),
 		joinReplyCh:  make(chan protocol.Envelope, 1),
-		approveCh:    make(chan protocol.Envelope, 1),
 		listReplyCh:  make(chan protocol.Envelope, 1),
 		adminReplyCh: make(chan protocol.Envelope, 1),
 	}
@@ -171,34 +164,19 @@ func resolve(host string, port int) (netip.AddrPort, error) {
 
 func (n *Node) join() error {
 	for {
-		result, err := n.tryJoin()
-		if err != nil {
-			if errors.Is(err, errFatal) {
-				return err
-			}
-			logx.Warn("join failed via %v: %v", n.serverAddr, err)
-			time.Sleep(joinRetryDelay)
-			continue
-		}
-		switch result {
-		case protocol.ResultActive:
+		err := n.tryJoin()
+		if err == nil {
 			return nil
-		case protocol.ResultPending:
-			ok, err := n.waitForApproval()
-			if err != nil {
-				return err
-			}
-			if ok {
-				return nil
-			}
-		default:
-			logx.Warn("join rejected by server, retrying in %s", joinRetryDelay)
-			time.Sleep(joinRetryDelay)
 		}
+		if errors.Is(err, errFatal) {
+			return err
+		}
+		logx.Warn("join failed via %v: %v", n.serverAddr, err)
+		time.Sleep(joinRetryDelay)
 	}
 }
 
-func (n *Node) tryJoin() (string, error) {
+func (n *Node) tryJoin() error {
 	verifier := n.verifier()
 	req := protocol.JoinRequest{
 		User:      n.cfg.User,
@@ -211,12 +189,12 @@ func (n *Node) tryJoin() (string, error) {
 	n.sendEnvelope(protocol.TypeJoinRequest, protocol.EncodeJSON(req))
 	env, err := waitEnvelope(n.joinReplyCh, joinTimeout)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if env.Type == protocol.TypeJoinChallenge {
 		var challenge protocol.JoinChallenge
 		if err := protocol.DecodeJSON(env.Body, &challenge); err != nil {
-			return "", err
+			return err
 		}
 		proof := protocol.Proof(verifier, challenge.Nonce,
 			n.cfg.User, n.cfg.Name, n.id.PublicBlob())
@@ -229,24 +207,21 @@ func (n *Node) tryJoin() (string, error) {
 		}))
 		env, err = waitEnvelope(n.joinReplyCh, joinTimeout)
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
 	if env.Type != protocol.TypeJoinReply {
-		return "", fmt.Errorf("unexpected message type %02x", env.Type)
+		return fmt.Errorf("unexpected message type %02x", env.Type)
 	}
 	var reply protocol.JoinReply
 	if err := protocol.DecodeJSON(env.Body, &reply); err != nil {
-		return "", err
+		return err
 	}
 	if reply.Result == protocol.ResultRejected {
-		return "", fmt.Errorf("server says: %s", reply.Error)
+		return fmt.Errorf("server says: %s", reply.Error)
 	}
 	n.acceptServerKeys(reply.ServerPub)
-	if reply.Result == protocol.ResultActive {
-		return protocol.ResultActive, n.adoptVPNIP(reply.VPNIP)
-	}
-	return reply.Result, nil
+	return n.adoptVPNIP(reply.VPNIP)
 }
 
 func (n *Node) acceptServerKeys(serverPub []byte) {
@@ -291,23 +266,6 @@ func (n *Node) adoptVPNIP(ipStr string) error {
 	setConnState("joined", ip.String())
 	logx.Success("machine %s joined as %s", n.cfg.Name, ip)
 	return nil
-}
-
-func (n *Node) waitForApproval() (bool, error) {
-	logx.Info("waiting for approval, retry every %s", joinRetryDelay)
-	env, err := waitEnvelope(n.approveCh, joinRetryDelay)
-	if err != nil {
-		return false, nil
-	}
-	var notify protocol.ApproveNotify
-	if err := protocol.DecodeJSON(env.Body, &notify); err != nil {
-		return false, nil
-	}
-	if err := n.adoptVPNIP(notify.VPNIP); err != nil {
-		return false, err
-	}
-	logx.Success("approval received")
-	return true, nil
 }
 
 func (n *Node) sendEnvelope(typ protocol.MsgType, body []byte) {

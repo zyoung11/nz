@@ -11,41 +11,52 @@ import (
 	"time"
 )
 
-type UserStatus string
+// OnlineWindow is how long after the last keepalive a machine still
+// counts as online.
+const OnlineWindow = 10 * time.Second
 
+// Deny sources recorded on a machine or a relation.
 const (
-	UserPending UserStatus = "pending"
-	UserActive  UserStatus = "active"
-	UserBlocked UserStatus = "blocked"
+	DenyByUser  = "user"
+	DenyByAdmin = "admin"
 )
 
-type MachineStatus string
-
-const (
-	MachinePending MachineStatus = "pending"
-	MachineActive  MachineStatus = "active"
-	MachineBlocked MachineStatus = "blocked"
-)
-
+// User is an account that owns machines. The user state shown in the
+// list is derived from the machine denies.
 type User struct {
-	Name     string     `json:"name"`
-	Salt     string     `json:"salt"`
-	Verifier string     `json:"verifier"`
-	Status   UserStatus `json:"status"`
-	JoinedAt time.Time  `json:"joined_at"`
+	Name     string    `json:"name"`
+	Salt     string    `json:"salt"`
+	Verifier string    `json:"verifier"`
+	JoinedAt time.Time `json:"joined_at"`
 }
 
+// Machine is a registered device. Denied is empty while the machine may
+// use the network, DenyByUser when the owning user denied it and
+// DenyByAdmin when the admin denied it.
 type Machine struct {
-	User        string        `json:"user"`
-	Name        string        `json:"name"`
-	DesiredIP   int           `json:"desired_ip,omitempty"`
-	Public      string        `json:"public"`
-	Fingerprint string        `json:"fingerprint"`
-	VPNIP       string        `json:"vpn_ip"`
-	Status      MachineStatus `json:"status"`
-	Trusted     bool          `json:"trusted"`
-	LastSeen    time.Time     `json:"last_seen"`
-	JoinedAt    time.Time     `json:"joined_at"`
+	User        string    `json:"user"`
+	Name        string    `json:"name"`
+	DesiredIP   int       `json:"desired_ip,omitempty"`
+	Public      string    `json:"public"`
+	Fingerprint string    `json:"fingerprint"`
+	VPNIP       string    `json:"vpn_ip"`
+	Denied      string    `json:"denied,omitempty"`
+	LastSeen    time.Time `json:"last_seen"`
+	JoinedAt    time.Time `json:"joined_at"`
+}
+
+// Allowed reports whether the machine may use the network.
+func (m Machine) Allowed() bool { return m.Denied == "" }
+
+// Relation is a call permission between two users or machines. Allow
+// opens Subject toward Target. Deny blacklists the pair in both
+// directions. Pairs without a record default to allow inside one user
+// and to deny across users.
+type Relation struct {
+	Subject string `json:"subject"`
+	Target  string `json:"target"`
+	Allow   bool   `json:"allow"`
+	ByAdmin bool   `json:"by_admin,omitempty"`
 }
 
 // IdentityData holds the machine key material.
@@ -62,32 +73,37 @@ type ServerAuth struct {
 	ExchPub []byte `json:"exch_pub,omitempty"`
 }
 
-// Grant authorizes a subject to actively call one machine. Subject is
-// a user name or a user name with a machine name. Target is a machine
-// name, where "server" means the server itself.
-type Grant struct {
-	Subject string `json:"subject"`
-	Target  string `json:"target"`
-}
-
-// MachineView is a machine marked for the querying machine itself.
+// MachineView is a machine marked for the querying machine itself. The
+// online flag is derived on the server clock at query time.
 type MachineView struct {
 	Machine
-	Self bool `json:"self,omitempty"`
+	Self   bool `json:"self,omitempty"`
+	Online bool `json:"online,omitempty"`
 }
 
 type State struct {
-	mu         sync.Mutex
-	path       string
-	Identity   *IdentityData `json:"identity,omitempty"`
-	ServerAuth *ServerAuth   `json:"server_auth,omitempty"`
-	Users      []User        `json:"users"`
-	Machines   []Machine     `json:"machines"`
-	Grants     []Grant       `json:"grants,omitempty"`
+	mu        sync.Mutex
+	path      string
+	Identity  *IdentityData `json:"identity,omitempty"`
+	ServerAuth *ServerAuth  `json:"server_auth,omitempty"`
+	Users     []User        `json:"users"`
+	Machines  []Machine     `json:"machines"`
+	Relations []Relation    `json:"relations,omitempty"`
 }
 
-// ParseTarget splits "friend" or "friend/laptop" into user and machine.
-// Machine is empty for a user target.
+// legacyState holds approval era fields used for migration only.
+type legacyState struct {
+	Machines []struct {
+		User   string `json:"user"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	} `json:"machines"`
+	Grants []struct {
+		Subject string `json:"subject"`
+		Target  string `json:"target"`
+	} `json:"grants"`
+}
+
 func ParseTarget(target string) (string, string, error) {
 	if target == "" {
 		return "", "", fmt.Errorf("target is empty")
@@ -100,6 +116,8 @@ func ParseTarget(target string) (string, string, error) {
 }
 
 // Load reads the state file at path, returning an empty state if absent.
+// Approval era fields are migrated: machines that were not active get an
+// admin deny and grants become allow relations.
 func Load(path string) (*State, error) {
 	s := &State{path: path}
 	data, err := os.ReadFile(path)
@@ -112,7 +130,40 @@ func Load(path string) (*State, error) {
 	if err := json.Unmarshal(data, s); err != nil {
 		return nil, fmt.Errorf("failed to parse state file %s: %w", path, err)
 	}
+	var legacy legacyState
+	if err := json.Unmarshal(data, &legacy); err == nil && s.migrate(legacy) {
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+// migrate folds legacy fields into the relation model. It reports
+// whether anything changed.
+func (s *State) migrate(legacy legacyState) bool {
+	changed := false
+	byName := make(map[string]string, len(legacy.Machines))
+	for _, lm := range legacy.Machines {
+		byName[lm.User+"/"+lm.Name] = lm.Status
+	}
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		if m.Denied != "" {
+			continue
+		}
+		if st := byName[m.User+"/"+m.Name]; st != "" && st != "active" {
+			m.Denied = DenyByAdmin
+			changed = true
+		}
+	}
+	for _, g := range legacy.Grants {
+		s.Relations = append(s.Relations, Relation{
+			Subject: g.Subject, Target: g.Target, Allow: true, ByAdmin: true,
+		})
+		changed = true
+	}
+	return changed
 }
 
 // Save writes the state file atomically.
@@ -144,68 +195,18 @@ func (s *State) Snapshot() ([]User, []Machine) {
 	return append([]User(nil), s.Users...), append([]Machine(nil), s.Machines...)
 }
 
-// Allow approves a pending user or machine.
-func (s *State) Allow(user, machine string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if machine == "" {
-		u := s.findUserLocked(user)
-		if u == nil {
-			return fmt.Errorf("user %s not found", user)
-		}
-		if u.Status != UserPending {
-			return fmt.Errorf("user %s is %s, not pending", user, u.Status)
-		}
-		u.Status = UserActive
-		return s.saveLocked()
-	}
-	m := s.findMachineLocked(user, machine)
-	if m == nil {
-		return fmt.Errorf("machine %s/%s not found", user, machine)
-	}
-	if m.Status != MachinePending {
-		return fmt.Errorf("machine %s/%s is %s, not pending", user, machine, m.Status)
-	}
-	u := s.findUserLocked(user)
-	if u == nil || u.Status != UserActive {
-		return fmt.Errorf("user %s is not active, allow the user first", user)
-	}
-	m.Status = MachineActive
-	return s.saveLocked()
-}
-
-// Deny removes a pending user or machine.
-func (s *State) Deny(user, machine string) error {
+// SetDenied denies the machine, or every machine of the user when
+// machine is empty. who is DenyByUser or DenyByAdmin.
+func (s *State) SetDenied(user, machine, who string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if machine == "" {
 		if s.findUserLocked(user) == nil {
 			return fmt.Errorf("user %s not found", user)
 		}
-		s.Users = removeUser(s.Users, user)
-		s.Machines = removeUserMachines(s.Machines, user)
-		return s.saveLocked()
-	}
-	if s.findMachineLocked(user, machine) == nil {
-		return fmt.Errorf("machine %s/%s not found", user, machine)
-	}
-	s.Machines = removeMachine(s.Machines, user, machine)
-	return s.saveLocked()
-}
-
-// Block disables a user with all machines, or a single machine.
-func (s *State) Block(user, machine string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if machine == "" {
-		u := s.findUserLocked(user)
-		if u == nil {
-			return fmt.Errorf("user %s not found", user)
-		}
-		u.Status = UserBlocked
 		for i := range s.Machines {
 			if s.Machines[i].User == user {
-				s.Machines[i].Status = MachineBlocked
+				s.Machines[i].Denied = who
 			}
 		}
 		return s.saveLocked()
@@ -214,26 +215,24 @@ func (s *State) Block(user, machine string) error {
 	if m == nil {
 		return fmt.Errorf("machine %s/%s not found", user, machine)
 	}
-	m.Status = MachineBlocked
+	m.Denied = who
 	return s.saveLocked()
 }
 
-// Unblock restores a blocked user or machine to active. Pending
-// entries are left untouched.
-func (s *State) Unblock(user, machine string) error {
+// ClearDenied allows the machine again, or every machine of the user
+// when machine is empty. A non admin caller may clear only user denies
+// and a bulk clear skips machines the admin denied.
+func (s *State) ClearDenied(user, machine string, byAdmin bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if machine == "" {
-		u := s.findUserLocked(user)
-		if u == nil {
+		if s.findUserLocked(user) == nil {
 			return fmt.Errorf("user %s not found", user)
 		}
-		if u.Status == UserBlocked {
-			u.Status = UserActive
-		}
 		for i := range s.Machines {
-			if s.Machines[i].User == user && s.Machines[i].Status == MachineBlocked {
-				s.Machines[i].Status = MachineActive
+			m := &s.Machines[i]
+			if m.User == user && (byAdmin || m.Denied != DenyByAdmin) {
+				m.Denied = ""
 			}
 		}
 		return s.saveLocked()
@@ -242,43 +241,152 @@ func (s *State) Unblock(user, machine string) error {
 	if m == nil {
 		return fmt.Errorf("machine %s/%s not found", user, machine)
 	}
-	if m.Status == MachineBlocked {
-		m.Status = MachineActive
+	if m.Denied == DenyByAdmin && !byAdmin {
+		return fmt.Errorf("machine %s/%s is denied by the admin, ask the admin", user, machine)
 	}
+	m.Denied = ""
 	return s.saveLocked()
 }
 
-// Trust allows a user or machine to reach admin machines.
-func (s *State) Trust(user, machine string) error {
-	return s.setTrust(user, machine, true)
-}
-
-// Untrust revokes trust from a user or machine.
-func (s *State) Untrust(user, machine string) error {
-	return s.setTrust(user, machine, false)
-}
-
-func (s *State) setTrust(user, machine string, trusted bool) error {
+// OpenRelation records that subject may actively call target. Only the
+// admin may open a relation. Opening clears every deny record on the
+// pair first and replaces an earlier record in the same direction, so
+// the opposite direction keeps its own record.
+func (s *State) OpenRelation(subject, target string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if machine == "" {
-		u := s.findUserLocked(user)
-		if u == nil {
-			return fmt.Errorf("user %s not found", user)
+	out := s.Relations[:0:0]
+	for _, r := range s.Relations {
+		deny := !r.Allow && relPairMatch(r, subject, target)
+		sameDir := r.Allow && r.Subject == subject && r.Target == target
+		if deny || sameDir {
+			continue
 		}
-		for i := range s.Machines {
-			if s.Machines[i].User == user {
-				s.Machines[i].Trusted = trusted
-			}
-		}
-		return s.saveLocked()
+		out = append(out, r)
 	}
-	m := s.findMachineLocked(user, machine)
-	if m == nil {
-		return fmt.Errorf("machine %s/%s not found", user, machine)
-	}
-	m.Trusted = trusted
+	s.Relations = append(out, Relation{Subject: subject, Target: target, Allow: true, ByAdmin: true})
 	return s.saveLocked()
+}
+
+// BlacklistRelation records a mutual deny for the pair of subject and
+// target. The records carry the caller source so a user blacklist can
+// be lifted by the user and an admin deny only by the admin.
+func (s *State) BlacklistRelation(subject, target string, byAdmin bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Relations = append(s.Relations,
+		Relation{Subject: subject, Target: target, Allow: false, ByAdmin: byAdmin},
+		Relation{Subject: target, Target: subject, Allow: false, ByAdmin: byAdmin},
+	)
+	return s.saveLocked()
+}
+
+// LiftRelation removes deny records on the pair. A non admin caller
+// removes only the records the user set, and lifting is allowed only
+// when at least one removable record exists.
+func (s *State) LiftRelation(subject, target string, byAdmin bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.Relations[:0:0]
+	removed := 0
+	for _, r := range s.Relations {
+		if r.Allow || !relPairMatch(r, subject, target) {
+			out = append(out, r)
+			continue
+		}
+		if !byAdmin && r.ByAdmin {
+			out = append(out, r)
+			continue
+		}
+		removed++
+	}
+	if removed == 0 {
+		return fmt.Errorf("no removable deny between %s and %s", subject, target)
+	}
+	s.Relations = out
+	return s.saveLocked()
+}
+
+// CanCall reports whether user's machine may actively call the target
+// machine. The most specific record wins and an explicit deny beats an
+// allow of the same scope. Pairs without a record default to allow
+// inside one user and to deny across users.
+func (s *State) CanCall(srcUser, srcMachine, dstUser, dstMachine string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	best := -1
+	allow := false
+	for _, r := range s.Relations {
+		match := relPoints(r, srcUser, srcMachine, dstUser, dstMachine)
+		if !match && !r.Allow {
+			match = relPoints(r, dstUser, dstMachine, srcUser, srcMachine)
+		}
+		if !match {
+			continue
+		}
+		score := relScore(r)
+		if score > best || (score == best && !r.Allow) {
+			best = score
+			allow = r.Allow
+		}
+	}
+	if best >= 0 {
+		return allow
+	}
+	return srcUser == dstUser
+}
+
+// relScore grades how specific a record is. A machine name on a side is
+// more specific than a bare user name, so machine level records win
+// over user level records.
+func relScore(r Relation) int {
+	score := 0
+	if strings.Contains(r.Subject, "/") {
+		score++
+	}
+	if strings.Contains(r.Target, "/") {
+		score++
+	}
+	return score
+}
+
+// relPairMatch reports whether the record addresses the unordered pair,
+// whatever its direction and allow flag.
+func relPairMatch(r Relation, subject, target string) bool {
+	return (r.Subject == subject && r.Target == target) ||
+		(r.Subject == target && r.Target == subject)
+}
+
+// relPoints reports whether the record addresses the pair from the
+// subject side toward the target side, where a bare user name covers
+// every machine of that user.
+func relPoints(r Relation, subUser, subMachine, tgtUser, tgtMachine string) bool {
+	subOK := r.Subject == subUser || r.Subject == subUser+"/"+subMachine
+	tgtOK := r.Target == tgtUser || r.Target == tgtUser+"/"+tgtMachine
+	return subOK && tgtOK
+}
+
+// UserState derives the authorization state of a user from its
+// machines: authorized when every machine is allowed, deny when none is
+// and partial otherwise. A user without machines shows deny.
+func UserState(machines []Machine, user string) string {
+	total, allowed := 0, 0
+	for _, m := range machines {
+		if m.User != user {
+			continue
+		}
+		total++
+		if m.Allowed() {
+			allowed++
+		}
+	}
+	if allowed == 0 {
+		return "deny"
+	}
+	if allowed == total {
+		return "authorized"
+	}
+	return "partial"
 }
 
 func (s *State) findUserLocked(name string) *User {
@@ -297,36 +405,6 @@ func (s *State) findMachineLocked(user, name string) *Machine {
 		}
 	}
 	return nil
-}
-
-func removeUser(users []User, name string) []User {
-	out := users[:0]
-	for _, u := range users {
-		if u.Name != name {
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
-func removeUserMachines(machines []Machine, user string) []Machine {
-	out := machines[:0]
-	for _, m := range machines {
-		if m.User != user {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func removeMachine(machines []Machine, user, name string) []Machine {
-	out := machines[:0]
-	for _, m := range machines {
-		if !(m.User == user && m.Name == name) {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 // GetUser returns a copy of the named user.
@@ -375,82 +453,21 @@ func (s *State) FindMachineByIP(ip string) (Machine, bool) {
 	return Machine{}, false
 }
 
-// ActiveMachines returns a copy of all active machines.
-func (s *State) ActiveMachines() []Machine {
+// AllowedMachines returns a copy of all machines that may use the
+// network.
+func (s *State) AllowedMachines() []Machine {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Machine, 0, len(s.Machines))
 	for _, m := range s.Machines {
-		if m.Status == MachineActive {
+		if m.Allowed() {
 			out = append(out, m)
 		}
 	}
 	return out
 }
 
-// Grant records that subject may actively call target.
-func (s *State) Grant(subject, target string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, g := range s.Grants {
-		if g.Subject == subject && g.Target == target {
-			return nil
-		}
-	}
-	s.Grants = append(s.Grants, Grant{Subject: subject, Target: target})
-	return s.saveLocked()
-}
-
-// Revoke removes the authorization of subject toward target.
-func (s *State) Revoke(subject, target string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.Grants[:0:0]
-	for _, g := range s.Grants {
-		if g.Subject != subject || g.Target != target {
-			out = append(out, g)
-		}
-	}
-	s.Grants = out
-	return s.saveLocked()
-}
-
-// GrantsView returns a copy of all grants.
-func (s *State) GrantsView() []Grant {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]Grant(nil), s.Grants...)
-}
-
-// GrantsOf lists the target machines subject may actively call.
-func (s *State) GrantsOf(subject string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]string, 0)
-	for _, g := range s.Grants {
-		if g.Subject == subject {
-			out = append(out, g.Target)
-		}
-	}
-	return out
-}
-
-// IsGranted reports whether user or its machine may actively call target.
-func (s *State) IsGranted(user, machine, target string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, g := range s.Grants {
-		if g.Target != target {
-			continue
-		}
-		if g.Subject == user || g.Subject == user+"/"+machine {
-			return true
-		}
-	}
-	return false
-}
-
-// Touch records machine activity for the last seen column.
+// Touch records machine activity for the online flag.
 func (s *State) Touch(user, machine string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -459,42 +476,35 @@ func (s *State) Touch(user, machine string) {
 	}
 }
 
-// RegisterJoin records a join attempt and returns the resulting status.
-// It returns "pending" for new users and new machines, the current status
-// for known machines and "rejected" for blocked or duplicated entries.
-func (s *State) RegisterJoin(user, machine, public, fingerprint string, salt, verifier []byte, desired int) (string, error) {
+// Register records a joining machine and creates the user on first
+// join. Known machines keep their deny state across rejoins.
+func (s *State) Register(user, machine, public, fingerprint string, salt, verifier []byte, desired int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u := s.findUserLocked(user)
 	if u == nil {
 		if len(salt) == 0 || len(verifier) == 0 {
-			return "", fmt.Errorf("new user %s must send salt and verifier", user)
+			return fmt.Errorf("new user %s must send salt and verifier", user)
 		}
 		s.Users = append(s.Users, User{
 			Name: user, Salt: base64.StdEncoding.EncodeToString(salt),
 			Verifier: base64.StdEncoding.EncodeToString(verifier),
-			Status:   UserPending, JoinedAt: time.Now(),
+			JoinedAt: time.Now(),
 		})
 		s.Machines = append(s.Machines, Machine{
 			User: user, Name: machine, Public: public, Fingerprint: fingerprint,
-			DesiredIP: desired, Status: MachinePending, JoinedAt: time.Now(),
+			DesiredIP: desired, LastSeen: time.Now(), JoinedAt: time.Now(),
 		})
-		return string(MachinePending), s.saveLocked()
-	}
-	if u.Status == UserBlocked {
-		return string(MachineBlocked), nil
+		return s.saveLocked()
 	}
 	for i := range s.Machines {
 		m := &s.Machines[i]
 		if m.Public != public {
 			continue
 		}
-		if m.Status == MachineBlocked {
-			return string(MachineBlocked), nil
-		}
 		if m.Name != machine {
 			if s.machineNameUsedLocked(user, machine, public) {
-				return "", fmt.Errorf("machine name %s/%s already used by another key", user, machine)
+				return fmt.Errorf("machine name %s/%s already used by another key", user, machine)
 			}
 			m.Name = machine
 		}
@@ -502,16 +512,16 @@ func (s *State) RegisterJoin(user, machine, public, fingerprint string, salt, ve
 			m.DesiredIP = desired
 		}
 		m.LastSeen = time.Now()
-		return string(m.Status), s.saveLocked()
+		return s.saveLocked()
 	}
 	if s.machineNameUsedLocked(user, machine, public) {
-		return "", fmt.Errorf("machine name %s/%s already used by another key", user, machine)
+		return fmt.Errorf("machine name %s/%s already used by another key", user, machine)
 	}
 	s.Machines = append(s.Machines, Machine{
 		User: user, Name: machine, Public: public, Fingerprint: fingerprint,
-		DesiredIP: desired, Status: MachinePending, JoinedAt: time.Now(),
+		DesiredIP: desired, LastSeen: time.Now(), JoinedAt: time.Now(),
 	})
-	return string(MachinePending), s.saveLocked()
+	return s.saveLocked()
 }
 
 func (s *State) machineNameUsedLocked(user, machine, public string) bool {
@@ -588,9 +598,9 @@ func (s *State) AllocateIP(subnet string, desired int) (string, error) {
 	return "", fmt.Errorf("subnet %s has no free address", subnet)
 }
 
-// EnsureAdmin keeps the admin user present and active. The salt and
-// verifier are stored only when the admin user is created, so admin
-// machines can register with password proof.
+// EnsureAdmin keeps the admin user present. The salt and verifier are
+// stored only when the admin user is created, so admin machines can
+// register with password proof.
 func (s *State) EnsureAdmin(name string, salt, verifier []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -600,12 +610,8 @@ func (s *State) EnsureAdmin(name string, salt, verifier []byte) error {
 			Name:     name,
 			Salt:     base64.StdEncoding.EncodeToString(salt),
 			Verifier: base64.StdEncoding.EncodeToString(verifier),
-			Status:   UserActive, JoinedAt: time.Now(),
+			JoinedAt: time.Now(),
 		})
-		return s.saveLocked()
-	}
-	if u.Status != UserActive {
-		u.Status = UserActive
 		return s.saveLocked()
 	}
 	return nil

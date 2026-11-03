@@ -8,17 +8,13 @@ import (
 )
 
 // AllowRelay reports whether src may send traffic to dst over relay.
+// The server machine may reach everyone as the network gateway, and
+// machines reach the server through their relations like any target.
 func (s *Server) AllowRelay(src, dst state.Machine) bool {
-	if src.User == s.adminName() {
+	if s.isServerMachine(src) {
 		return true
 	}
-	if src.User == dst.User {
-		return true
-	}
-	if dst.User == s.adminName() {
-		return s.st.IsGranted(src.User, src.Name, dst.Name)
-	}
-	return false
+	return s.st.CanCall(src.User, src.Name, dst.User, dst.Name)
 }
 
 // AllowP2P reports whether the pair may connect directly.
@@ -34,7 +30,12 @@ func (s *Server) AllowAddressExchange(a, b state.Machine) bool {
 
 // ServerMachine returns the pseudo machine entry for the server itself.
 func (s *Server) ServerMachine() state.Machine {
-	return state.Machine{User: s.adminName(), Name: "server", Status: state.MachineActive}
+	return state.Machine{User: s.adminName(), Name: "server"}
+}
+
+// isServerMachine reports whether the entry is the server itself.
+func (s *Server) isServerMachine(m state.Machine) bool {
+	return m.Name == "server" && m.User == s.adminName()
 }
 
 func (s *Server) adminName() string {

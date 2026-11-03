@@ -3,8 +3,6 @@ source "$(dirname "$0")/lib.sh"
 
 info "reload applies a new pinned ip"
 
-nzs allow friend >/dev/null 2>&1
-nzs allow friend/pc >/dev/null 2>&1
 sleep 1
 expect_eq "baseline ip before reload" "$(machine_ip_by_name pc)" "192.168.100.7"
 
@@ -25,7 +23,7 @@ expect_eq "ip reused without a pin" "$(machine_ip_by_name pc)" "192.168.100.9"
 info "node rename through reload"
 podman exec nz-node-c sh -c 'echo "{\"mode\":\"node\",\"user\":\"friend\",\"password\":\"friendpw\",\"name\":\"pcrenamed\",\"domain\":\"nz-server\",\"port\":4399}" > /cfg/config.json'
 podman exec nz-node-c nz reload >/dev/null 2>&1
-sleep 3
+wait_registered pcrenamed 15
 out=$(podman exec nz-server nz list 2>&1)
 expect_contains "rename applies through reload" "$out" "pcrenamed"
 

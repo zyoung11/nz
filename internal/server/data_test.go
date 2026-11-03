@@ -8,7 +8,6 @@ import (
 
 	"nz/internal/identity"
 	"nz/internal/protocol"
-	"nz/internal/state"
 )
 
 type signedClient struct {
@@ -30,19 +29,10 @@ func (e *testEnv) newSignedClient(t *testing.T, user, machine string) *signedCli
 	t.Cleanup(func() { conn.Close() })
 	c := &signedClient{conn: conn, id: id}
 	reply := e.joinAs(t, conn, user, machine, id.PublicBlob())
-	if err := e.st.Allow(user, ""); err != nil {
-		t.Fatalf("allow user: %v", err)
+	if reply.VPNIP == "" {
+		t.Fatalf("join reply carries no vpn ip")
 	}
-	if err := e.st.Allow(user, machine); err != nil {
-		t.Fatalf("allow machine: %v", err)
-	}
-	ip, err := e.st.AllocateIP("192.168.200.0/24", 0)
-	if err != nil {
-		t.Fatalf("allocate: %v", err)
-	}
-	e.st.SetMachineIP(user, machine, ip)
-	c.ip = netip.MustParseAddr(ip)
-	_ = reply
+	c.ip = netip.MustParseAddr(reply.VPNIP)
 	c.keepAlive(t, e)
 	return c
 }
@@ -63,6 +53,23 @@ func (e *testEnv) joinAs(t *testing.T, conn *net.UDPConn, user, machine string, 
 		t.Fatalf("join reply: %v", err)
 	}
 	env, _ := protocol.Unmarshal(buf[:n])
+	if env.Type == protocol.TypeJoinChallenge {
+		var challenge protocol.JoinChallenge
+		protocol.DecodeJSON(env.Body, &challenge)
+		proof := protocol.Proof([]byte("verifier"), challenge.Nonce, user, machine, pub)
+		conn.WriteToUDPAddrPort(protocol.Marshal(protocol.Envelope{
+			Type: protocol.TypeJoinProof,
+			Body: protocol.EncodeJSON(protocol.JoinProof{
+				User: user, Machine: machine, Public: pub, Proof: proof,
+			}),
+		}), e.addr)
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err = conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("join reply: %v", err)
+		}
+		env, _ = protocol.Unmarshal(buf[:n])
+	}
 	var reply protocol.JoinReply
 	protocol.DecodeJSON(env.Body, &reply)
 	return reply
@@ -105,13 +112,13 @@ func (c *signedClient) tryRecv(t *testing.T) bool {
 	return false
 }
 
-func TestRelayForwardedForAdmin(t *testing.T) {
+func TestRelayForwardedForSameUser(t *testing.T) {
 	e := newTestEnv(t)
-	adminM := e.newSignedClient(t, "me", "desktop")
-	other := e.newSignedClient(t, "bob", "pc")
-	adminM.sendRelay(t, e, other.ip)
+	mine := e.newSignedClient(t, "bob", "pc")
+	other := e.newSignedClient(t, "bob", "laptop")
+	mine.sendRelay(t, e, other.ip)
 	if !other.tryRecv(t) {
-		t.Errorf("admin relay not forwarded")
+		t.Errorf("same user relay not forwarded")
 	}
 }
 
@@ -123,8 +130,8 @@ func TestRelayDeniedAcrossUsers(t *testing.T) {
 	if other.tryRecv(t) {
 		t.Errorf("cross user relay must be dropped")
 	}
-	if err := e.st.Grant("friend/laptop", "desktop"); err != nil {
-		t.Fatalf("grant: %v", err)
+	if err := e.st.OpenRelation("friend/laptop", "me/desktop"); err != nil {
+		t.Fatalf("open relation: %v", err)
 	}
 	friend.sendRelay(t, e, e.srv.serverIP())
 	if friend.tryRecv(t) {
@@ -134,15 +141,15 @@ func TestRelayDeniedAcrossUsers(t *testing.T) {
 
 func TestForgedSourceDropped(t *testing.T) {
 	e := newTestEnv(t)
-	adminM := e.newSignedClient(t, "me", "desktop")
-	other := e.newSignedClient(t, "bob", "pc")
+	victim := e.newSignedClient(t, "bob", "pc")
+	real := e.newSignedClient(t, "bob", "laptop")
 	forged := e.newSignedClient(t, "friend", "laptop")
 
 	cipher, _ := protocol.Seal(make([]byte, 32), []byte("forged"))
-	msg := protocol.SignedMessage{Type: protocol.TypeRelayData, SrcIP: adminM.ip, DstIP: other.ip, Payload: cipher}
+	msg := protocol.SignedMessage{Type: protocol.TypeRelayData, SrcIP: real.ip, DstIP: victim.ip, Payload: cipher}
 	body := protocol.MarshalSigned(msg, forged.id.Sign)
 	forged.conn.WriteToUDPAddrPort(protocol.Marshal(protocol.Envelope{Type: protocol.TypeRelayData, Body: body}), e.addr)
-	if other.tryRecv(t) {
+	if victim.tryRecv(t) {
 		t.Errorf("forged source packet must be dropped")
 	}
 }
@@ -159,12 +166,19 @@ func TestPeerQueryHidesAddressOnOneWay(t *testing.T) {
 	if answer.HasAddr {
 		t.Errorf("one way pair must not get addresses")
 	}
-	if err := e.st.Grant("friend/laptop", "desktop"); err != nil {
-		t.Fatalf("grant: %v", err)
+	if err := e.st.OpenRelation("friend/laptop", "me/desktop"); err != nil {
+		t.Fatalf("open relation: %v", err)
+	}
+	answer = e.queryPeerAs(t, friend, adminM.ip)
+	if answer.HasAddr {
+		t.Errorf("one way relation must still hide addresses")
+	}
+	if err := e.st.OpenRelation("me/desktop", "friend/laptop"); err != nil {
+		t.Fatalf("open relation: %v", err)
 	}
 	answer = e.queryPeerAs(t, friend, adminM.ip)
 	if !answer.HasAddr {
-		t.Errorf("trusted pair is two way, address must be shared")
+		t.Errorf("two way relation must share addresses")
 	}
 }
 
@@ -203,5 +217,3 @@ func (e *testEnv) queryPeerAs(t *testing.T, c *signedClient, target netip.Addr) 
 	t.Fatal("peer query reply timeout")
 	return protocol.PeerAnswer{}
 }
-
-var _ = state.MachineActive

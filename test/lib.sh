@@ -87,16 +87,16 @@ wait_joined() {
 	return 1
 }
 
-wait_pending() {
+wait_registered() {
 	local name="$1" timeout="${2:-20}"
 	local deadline=$((SECONDS + timeout))
 	while ((SECONDS < deadline)); do
-		if [[ "$(podman exec nz-server nz list --pending 2>&1)" == *"$name"* ]]; then
+		if [[ "$(podman exec nz-server nz list 2>&1)" == *"$name"* ]]; then
 			return 0
 		fi
 		sleep 1
 	done
-	err "machine $name did not appear in pending"
+	err "machine $name did not appear in the list"
 	FAILS=$((FAILS + 1))
 	return 1
 }
@@ -105,18 +105,14 @@ machine_ip() {
 	nzs list | grep -oE "192\.168\.200\.[0-9]+" | sed -n "${1}p"
 }
 
-reset_grants() {
+reset_relations() {
 	podman cp nz-server:/cfg/state.json /tmp/nz-state.json 2>/dev/null
 	python3 - <<'PYEOF2'
 import json
 d = json.load(open("/tmp/nz-state.json"))
-d["grants"] = []
+d["relations"] = []
 for m in d.get("machines", []):
-    if m.get("status") == "blocked":
-        m["status"] = "active"
-for u in d.get("users", []):
-    if u.get("status") == "blocked":
-        u["status"] = "active"
+    m.pop("denied", None)
 json.dump(d, open("/tmp/nz-state.json", "w"), indent=2)
 PYEOF2
 	podman cp /tmp/nz-state.json nz-server:/cfg/state.json 2>/dev/null

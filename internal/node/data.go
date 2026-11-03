@@ -52,8 +52,6 @@ func (n *Node) readFromUDP() {
 			deliver(n.adminReplyCh, env)
 		case protocol.TypeJoinChallenge, protocol.TypeJoinReply:
 			deliver(n.joinReplyCh, env)
-		case protocol.TypeApproveNotify:
-			deliver(n.approveCh, env)
 		case protocol.TypePolicyChanged:
 			n.handlePolicyChanged(env)
 		case protocol.TypePeerIntro:
@@ -90,7 +88,7 @@ func (n *Node) readFromTUN() {
 }
 
 func (n *Node) sendTo(dst netip.Addr, raw []byte) {
-	if selfBlocked.Load() {
+	if selfDenied.Load() {
 		return
 	}
 	p := n.ensurePeer(dst)
@@ -308,7 +306,7 @@ func (n *Node) serverAuthFailed() {
 }
 
 func (n *Node) handleData(env protocol.Envelope, from netip.AddrPort) {
-	if selfBlocked.Load() {
+	if selfDenied.Load() {
 		return
 	}
 	signed, sig, err := protocol.ParseSigned(env.Body)
@@ -422,7 +420,7 @@ func (n *Node) handlePolicyChanged(env protocol.Envelope) {
 		Status string `json:"status"`
 	}
 	if err := protocol.DecodeJSON(signed.Payload, &payload); err == nil {
-		selfBlocked.Store(payload.Status == "blocked")
+		selfDenied.Store(payload.Status == "deny")
 	}
 	n.dropAllPeers()
 }

@@ -9,9 +9,15 @@ sleep 1
 podman exec -d nz-server nz run --config /cfg/config.json --log
 ok "server restarted with a fresh identity"
 
-sleep 25
-
-if ping_vpn node-a 192.168.100.1; then
+recovered=""
+for _ in $(seq 1 40); do
+	if ping_vpn node-a 192.168.100.1; then
+		recovered=1
+		break
+	fi
+	sleep 1
+done
+if [ -n "$recovered" ]; then
 	ok "admin machine recovered after server key rotation"
 else
 	err "node cannot reach the server after key rotation"

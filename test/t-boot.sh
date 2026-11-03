@@ -3,7 +3,7 @@ source "$(dirname "$0")/lib.sh"
 
 info "boot resilience"
 
-nzs allow friend/laptop >/dev/null 2>&1
+nzs allow friend/laptop --to me/server >/dev/null 2>&1
 ip_laptop=$(machine_ip_by_name laptop)
 
 info "daemon survives a hard kill"

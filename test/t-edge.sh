@@ -3,15 +3,13 @@ source "$(dirname "$0")/lib.sh"
 
 info "edge cases"
 
-nzs allow friend >/dev/null 2>&1
-nzs allow friend/pc >/dev/null 2>&1
 sleep 2
 
-info "repeated approval is idempotent"
+info "repeated allow is idempotent"
 out=$(nzs allow friend/laptop 2>&1)
-expect_contains "approve an active machine is a grant" "$out" "done"
+expect_contains "allow on an allowed machine is fine" "$out" "done"
 
-info "repeated block is idempotent"
+info "repeated deny is idempotent"
 nzs deny friend/laptop >/dev/null 2>&1
 out=$(nzs deny friend/laptop 2>&1)
 expect_contains "block a blocked machine is fine" "$out" "done"
@@ -26,17 +24,17 @@ expect_contains "two targets reported" "$out" "needs one target"
 out=$(nzs allow /x 2>&1)
 expect_contains "empty user reported" "$out" "no user part"
 
-info "pending machine carries no traffic"
+info "fresh machine gets its address on join"
 podman exec nz-node-c sh -c 'cp /cfg/state.json /cfg/state.bak'
 podman exec nz-node-c rm -f /cfg/state.json
 podman exec nz-node-c sh -c 'echo "{\"mode\":\"node\",\"user\":\"friend\",\"password\":\"friendpw\",\"name\":\"ghost\",\"domain\":\"nz-server\",\"port\":4399}" > /cfg/config.json'
 start_node_daemon node-c
-wait_pending ghost
+wait_registered ghost
 ip_ghost=$(machine_ip_by_name ghost)
-if [ -z "$ip_ghost" ]; then
-	ok "pending machine has no tunnel yet"
+if [ -n "$ip_ghost" ]; then
+	ok "fresh machine has an address"
 else
-	err "pending machine has a tunnel already"
+	err "fresh machine has no address"
 	FAILS=$((FAILS + 1))
 fi
 podman exec nz-node-c sh -c 'mv /cfg/state.bak /cfg/state.json'

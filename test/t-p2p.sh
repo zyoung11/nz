@@ -3,8 +3,6 @@ source "$(dirname "$0")/lib.sh"
 
 info "same user machines reach each other"
 
-nzs allow friend/pc
-sleep 2
 wait_joined node-c 10
 
 ip_pc=$(machine_ip_by_name pc)

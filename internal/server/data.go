@@ -19,7 +19,7 @@ func (s *Server) handleSigned(env protocol.Envelope, remote netip.AddrPort) {
 	if !ok {
 		return
 	}
-	if isDataPlane(env.Type) && src.Status != state.MachineActive {
+	if isDataPlane(env.Type) && !src.Allowed() {
 		return
 	}
 	s.rememberIPEndpoint(signed.SrcIP, remote)
@@ -92,7 +92,7 @@ func (s *Server) hasRecentFlow(src, dst netip.Addr) bool {
 
 func (s *Server) relayData(m protocol.SignedMessage, raw []byte, src state.Machine) {
 	dst, ok := s.st.FindMachineByIP(m.DstIP.String())
-	if !ok || dst.Status != state.MachineActive {
+	if !ok || !dst.Allowed() {
 		return
 	}
 	if s.AllowRelay(src, dst) {
@@ -137,11 +137,11 @@ func (s *Server) handlePeerQuery(m protocol.SignedMessage, src state.Machine, re
 	}
 	answer := protocol.PeerAnswer{Found: false}
 	dst, found := s.st.FindMachineByIP(target.String())
-	if found && dst.Status == state.MachineActive {
+	if found && dst.Allowed() {
 		answer = protocol.PeerAnswer{
 			Found:       true,
-			CanCall:     src.Status == state.MachineActive && s.AllowRelay(src, dst),
-			CanCallBack: dst.Status == state.MachineActive && s.AllowRelay(dst, src),
+			CanCall:     src.Allowed() && s.AllowRelay(src, dst),
+			CanCallBack: dst.Allowed() && s.AllowRelay(dst, src),
 		}
 		answer.SignPub, answer.ExchPub = machineKeys(dst)
 		if s.AllowAddressExchange(src, dst) {
@@ -183,9 +183,8 @@ func (s *Server) handleMachineList(m protocol.SignedMessage, src state.Machine) 
 		Machine: "server",
 		VPNIP:   s.serverIP().String(),
 		Status:  "online",
-		Trusted: true,
 	})
-	for _, other := range s.st.ActiveMachines() {
+	for _, other := range s.st.AllowedMachines() {
 		if !s.AllowRelay(src, other) {
 			continue
 		}
@@ -193,7 +192,7 @@ func (s *Server) handleMachineList(m protocol.SignedMessage, src state.Machine) 
 		status := "unknown"
 		if !other.LastSeen.IsZero() {
 			status = "offline"
-			if time.Since(other.LastSeen) < 15*time.Second {
+			if time.Since(other.LastSeen) < state.OnlineWindow {
 				status = "online"
 			}
 		}
@@ -203,7 +202,6 @@ func (s *Server) handleMachineList(m protocol.SignedMessage, src state.Machine) 
 			VPNIP:       other.VPNIP,
 			SignPub:     signPub,
 			ExchPub:     exchPub,
-			Trusted:     other.Trusted || other.User == s.cfg.Admin.Name,
 			Status:      status,
 			Self:        other.VPNIP == m.SrcIP.String(),
 			CanCall:     s.AllowRelay(src, other),
@@ -245,7 +243,7 @@ func (s *Server) readFromTUN() {
 
 func (s *Server) sendLocalData(dst netip.Addr, raw []byte) {
 	m, ok := s.st.FindMachineByIP(dst.String())
-	if !ok || m.Status != state.MachineActive {
+	if !ok || !m.Allowed() {
 		return
 	}
 	if !s.AllowRelay(s.ServerMachine(), m) {
@@ -283,14 +281,11 @@ func (s *Server) handleAdminRequest(m protocol.SignedMessage, src state.Machine)
 		if err != nil {
 			reply.Error = err.Error()
 		}
-	} else if src.User != s.adminName() {
-		reply.OK = false
-		reply.Error = "only admin machines can manage"
-	} else if err := s.AdminCommand(req.Command, req.Target, req.To); err != nil {
+	} else if err := s.AdminCommand(req.Command, req.Target, req.To, src.User, src.User == s.adminName()); err != nil {
 		reply.OK = false
 		reply.Error = err.Error()
 	} else {
-		logx.Success("%s %s applied remotely", req.Command, req.Target)
+		logx.Success("%s %s applied by %s", req.Command, req.Target, src.User)
 	}
 	signed := protocol.SignedMessage{
 		Type:    protocol.TypeAdminRpy,
