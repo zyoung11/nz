@@ -85,16 +85,16 @@ func printUserTable(users []state.User, machines []state.MachineView) {
 	})
 
 	for _, g := range groups {
-		fmt.Printf("\n%s%s%s\n", colorBold, g.user, colorReset)
+		fmt.Printf("\n%sUser: %s%s\n", colorBold, g.user, colorReset)
 		if len(g.machines) == 0 {
 			fmt.Println("  no machines")
 			continue
 		}
-		header := []string{"Machine", "VPN IP", "Permission", "Status", "Key", "Last Seen"}
+		header := []string{"Machine", "VPN IP", "Permission", "Status", "Last Seen"}
 		rows := make([][]string, 0, len(g.machines))
 		for _, m := range g.machines {
 			rows = append(rows, []string{
-				m.Name, dash(m.VPNIP), machinePermission(m.Machine), deviceStatus(m), dash(m.Fingerprint),
+				m.Name, dash(m.VPNIP), machinePermission(m.Machine), deviceStatus(m),
 				formatSeen(m.LastSeen),
 			})
 		}
