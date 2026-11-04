@@ -16,3 +16,4 @@ n0.auth.json
 state.json
 update.sh
 dist/
+test/bin/
